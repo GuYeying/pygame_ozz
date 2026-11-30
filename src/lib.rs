@@ -14,6 +14,8 @@
 //! 渲染接入路径（v1 数据面）：`model_matrices()` = 每关节 16 f32 列主
 //! 矩阵流——引擎蒙皮 mesh draw 面落地后接 GPU；v1 为数据出口。
 
+pub mod build;
+
 use glam::Mat4;
 use ozz_animation_rs::{
     Animation, LocalToModelJob, SamplingContext, SamplingJob, Skeleton, SoaTransform,
