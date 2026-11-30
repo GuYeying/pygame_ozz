@@ -309,7 +309,7 @@ pub fn animation_bytes(name: &str, times: &[f32], frames: &[Vec<[f32; 10]>]) -> 
     // 2 × 对齐轨数时采样断言会挂（小骨架才会碰上，补位代价为零）
     let padded = num_joints.div_ceil(4) * 4;
     let identity = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let frames: Vec<Vec<[f32; 10]>> = frames
+    let mut frames: Vec<Vec<[f32; 10]>> = frames
         .iter()
         .map(|f| {
             let mut f = f.clone();
@@ -319,9 +319,37 @@ pub fn animation_bytes(name: &str, times: &[f32], frames: &[Vec<[f32; 10]>]) -> 
         .collect();
     let num_joints = padded;
 
+    // 时间点归一化到 0..1：上游 `sampling_job::key_ratio` 直接拿
+    // `timepoints[ratios[at]]` 和 `ratio`（0..1）比大小，中间没有乘时长这一步，
+    // 所以存档里的 timepoints 必须是比例值。写秒值会让 ratio=1 只走到动画的第
+    // 1 秒（播放快一倍 + 卡在中途）。`duration` 字段仍写真实秒数，供上层算进度。
+    let t0 = times[0];
+    let duration = times[times.len() - 1] - t0;
+    if duration <= 0.0 {
+        return None;
+    }
+    let inv_duration = duration.recip();
+
+    // 四元数半球对齐：ozz 插值是 `SoaQuat::nlerp`（纯 lerp + 归一，无最短路径
+    // 判断）。同轨相邻两键若 dot < 0（转了半圈的另一半写法），插值会走长弧、
+    // 中途穿过近零长度再归一，姿态表现为"拧"一下。只翻符号不改旋转，静止姿态
+    // 完全不变，因此可以无条件做。
+    for j in 0..num_joints {
+        for f in 1..frames.len() {
+            let prev = frames[f - 1][j];
+            let mut cur = frames[f][j];
+            let dot = prev[3] * cur[3] + prev[4] * cur[4] + prev[5] * cur[5] + prev[6] * cur[6];
+            if dot < 0.0 {
+                for k in 3..7 {
+                    cur[k] = -cur[k];
+                }
+                frames[f][j] = cur;
+            }
+        }
+    }
+
     let num_tracks = num_joints as u32;
     let num_keys = (num_joints * times.len()) as u32;
-    let duration = times[times.len() - 1];
     let name_bytes = name.as_bytes();
 
     let mut out = Vec::with_capacity(64 * frames.len() * num_joints);
@@ -345,7 +373,7 @@ pub fn animation_bytes(name: &str, times: &[f32], frames: &[Vec<[f32; 10]>]) -> 
 
     out.extend_from_slice(name_bytes);
     for t in times {
-        push_f32(&mut out, *t);
+        push_f32(&mut out, (t - t0) * inv_duration);
     }
 
     let ratio_u8 = times.len() <= u8::MAX as usize;
@@ -512,6 +540,80 @@ mod tests {
         // 90 度后末端绕 Z 转到 (-1, 1, 0)
         assert!((m1[2 * 16 + 12] + 1.0).abs() < 1e-3, "{:?}", &m1[32..48]);
         assert!((m1[2 * 16 + 13] - 1.0).abs() < 1e-3, "{:?}", &m1[32..48]);
+    }
+
+    #[test]
+    fn timepoints_are_ratios_not_seconds() {
+        // 时长 ≠ 1 秒：ratio=0.5 必须正好取到中点姿态。
+        // （timepoints 写秒值时，ratio 只走到动画的第 1 秒，这里会直接暴露）
+        let joints = chain_joints();
+        let skel_bytes = skeleton_bytes(&joints).unwrap();
+        let frame = |y: f32| -> Vec<[f32; 10]> {
+            vec![
+                [0.0, y, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            ]
+        };
+        // 4 秒、5 帧，根骨 y 从 0 线性走到 4
+        let times = [0.0f32, 1.0, 2.0, 3.0, 4.0];
+        let frames: Vec<_> = (0..5).map(|i| frame(i as f32)).collect();
+        let anim_bytes = animation_bytes("ramp", &times, &frames).expect("写动画");
+        let mut p = Player::new(&skel_bytes, &anim_bytes).expect("Player 构建");
+        for (r, want) in [
+            (0.0f32, 0.0f32),
+            (0.125, 0.5),
+            (0.25, 1.0),
+            (0.5, 2.0),
+            (0.75, 3.0),
+            (1.0, 4.0),
+        ] {
+            p.sample(r).unwrap();
+            let y = p.model_matrices()[13];
+            assert!((y - want).abs() < 2e-2, "ratio={r} y={y} want {want}");
+        }
+    }
+
+    #[test]
+    fn quat_keys_are_hemisphere_aligned() {
+        // 同轨相邻两键符号相反（-q 与 q 是同一旋转）：插值必须走短弧。
+        // 90 度绕 Z 的四元数 = (0,0,sin45,cos45)；反号写法 = 四分量全翻。
+        let joints = chain_joints();
+        let skel_bytes = skeleton_bytes(&joints).unwrap();
+        let (s, c) = (90.0f32.to_radians() / 2.0).sin_cos();
+        let frame = |q: [f32; 4]| -> Vec<[f32; 10]> {
+            vec![
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, q[0], q[1], q[2], q[3], 1.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            ]
+        };
+        let times = [0.0f32, 1.0, 2.0];
+        let frames = vec![
+            frame([0.0, 0.0, 0.0, 1.0]),
+            frame([0.0, 0.0, s, c]),
+            frame([0.0, 0.0, -s, -c]), // 与上一帧是同一个 90 度
+        ];
+        let anim_bytes = animation_bytes("flip", &times, &frames).expect("写动画");
+        let mut p = Player::new(&skel_bytes, &anim_bytes).expect("Player 构建");
+        // 0.25 是 0 度 → 90 度的中点：末端应到 (-sin45, 1+cos45)
+        p.sample(0.25).unwrap();
+        let m = p.model_matrices();
+        let r45 = 45.0f32.to_radians();
+        let want = (-r45.sin(), 1.0 + r45.cos());
+        assert!(
+            (m[2 * 16 + 12] - want.0).abs() < 5e-2 && (m[2 * 16 + 13] - want.1).abs() < 5e-2,
+            "r=0.25 应接近 45 度：{:?}",
+            &m[32..48]
+        );
+        // 0.75 落在两个等值键之间：必须仍停在 90 度，不能绕反方向弹开
+        p.sample(0.75).unwrap();
+        let m2 = p.model_matrices();
+        assert!(
+            (m2[2 * 16 + 12] + 1.0).abs() < 5e-2 && (m2[2 * 16 + 13] - 1.0).abs() < 5e-2,
+            "r=0.75 应仍停在 90 度：{:?}",
+            &m2[32..48]
+        );
     }
 
     #[test]
