@@ -151,6 +151,37 @@ impl Player {
             .unwrap_or_default()
     }
 
+    /// 关节世界位置的 xy 包围盒 (minx, miny, maxx, maxy)——上一次 sample
+    /// 的缓存。
+    ///
+    /// 自适应缩放的调用方只要这 4 个数，不必把每个关节搬出去再自己
+    /// 求 min/max。关节数组在构造时按单位阵铺好，所以未 sample 时是
+    /// (0,0,0,0)（全在原点）——要在 sample() 之后取。None 只在读锁被
+    /// 毒化时出现。
+    pub fn joint_bounds_xy(&self) -> Option<(f32, f32, f32, f32)> {
+        let models = self.models.read().ok()?;
+        let mut it = models.iter();
+        let first = it.next()?;
+        let (mut minx, mut miny) = (first.w_axis.x, first.w_axis.y);
+        let (mut maxx, mut maxy) = (minx, miny);
+        for t in it {
+            let (x, y) = (t.w_axis.x, t.w_axis.y);
+            if x < minx {
+                minx = x;
+            }
+            if y < miny {
+                miny = y;
+            }
+            if x > maxx {
+                maxx = x;
+            }
+            if y > maxy {
+                maxy = y;
+            }
+        }
+        Some((minx, miny, maxx, maxy))
+    }
+
     /// 父关节索引表（骨序；根 = -1）——骨骼连线段的拓扑。
     pub fn joint_parents(&self) -> Vec<i16> {
         self.skeleton.joint_parents().to_vec()
