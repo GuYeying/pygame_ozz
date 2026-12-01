@@ -110,6 +110,33 @@ impl Player {
             .unwrap_or_default()
     }
 
+    /// 定长版本的模型矩阵流——GPU 骨骼数组的消费形态：不足 `max_bones`
+    /// 的槽位补单位阵，shader 里 `array<mat4x4<f32>, N>` 是定长，调用方
+    /// 不用再在脚本里拼单位阵。骨数超过 `max_bones` 直接报错（截断会写出
+    /// 静默错画面，不干）。
+    pub fn model_matrices_padded(&self, max_bones: usize) -> Result<Vec<f32>, String> {
+        let models = self
+            .models
+            .read()
+            .map_err(|_| "模型矩阵锁被占（上一次 sample 还没结束？）".to_owned())?;
+        if models.len() > max_bones {
+            return Err(format!(
+                "骨骼 {} 根超过 max_bones {max_bones}——shader 的骨骼数组装不下",
+                models.len()
+            ));
+        }
+        let mut out: Vec<f32> = Vec::with_capacity(max_bones * 16);
+        for m in models.iter() {
+            out.extend_from_slice(&m.to_cols_array());
+        }
+        for _ in models.len()..max_bones {
+            out.extend_from_slice(&[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]);
+        }
+        Ok(out)
+    }
+
     /// 动画时长（秒）。
     pub fn duration(&self) -> f32 {
         self.animation.duration()
