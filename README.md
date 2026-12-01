@@ -18,6 +18,7 @@ nightly 宿主构建激活（`cargo +nightly build --features ozz`）。
 let mut p = Player::new(demo_skeleton_bytes(), demo_animation_bytes())?;
 p.sample(0.5)?;                       // ratio 0..1
 let mats = p.model_matrices();        // 每关节 16 f32 列主
+let (x0, y0, x1, y1) = p.joint_bounds_xy().unwrap();   // 关节 xy 包围盒
 ```
 
 Python 面（nightly 宿主）：
@@ -26,5 +27,6 @@ Python 面（nightly 宿主）：
 import pygame_ozz
 p = pygame_ozz.demo_player()
 p.sample(0.5)
-mats = p.model_matrices()             # 每关节 16 f32 列主
+mats = p.model_matrices()             # f32 Array，每关节 16 f32 列主
+b = p.joint_bounds_xy()               # (minx, miny, maxx, maxy)
 ```
