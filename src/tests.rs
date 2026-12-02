@@ -123,6 +123,23 @@ fn fold_rest_fills_uncovered_weight() {
 }
 
 #[test]
+fn fold_deficit_falls_into_base_layer() {
+    // 两层各 0.5：缺额兜给第 0 层，结果就是纯净的 0.5/0.5，不掺 rest
+    let skel = make_skeleton(2);
+    let rest = skel.rest_pose();
+    let a = pose_with(&skel, 0.0, 0.0);
+    let b = pose_with(&skel, 10.0, 0.0);
+    let out = fold(&[Layer::new(&a, 0.5), Layer::new(&b, 0.5)], &rest).unwrap();
+    assert!((out.joint(0).unwrap().translation[0] - 5.0).abs() < 1e-4);
+
+    // 底层带 mask：mask 外的骨仍然回 rest，不被底层拽走
+    let mask = skel.mask(&["j0"], 0).unwrap();
+    let out = fold(&[Layer::new(&b, 1.0).mask(&mask)], &rest).unwrap();
+    assert!((out.joint(0).unwrap().translation[0] - 10.0).abs() < 1e-4);
+    assert!(out.joint(1).unwrap().translation[0].abs() < 1e-6, "mask 外回 rest");
+}
+
+#[test]
 fn skeleton_mismatch_is_rejected() {
     let skel_a = make_skeleton(3);
     let skel_b = {

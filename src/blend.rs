@@ -94,7 +94,8 @@ pub fn blend(
 /// 层栈求值：N 层 → 一个最终 Pose。
 ///
 /// 规则：
-/// - 每骨显式权重 `p_i = e_i · Π_{k>i}(1 - e_k)`，缺额由 `rest` 补齐；
+/// - 每骨显式权重 `p_i = e_i · Π_{k>i}(1 - e_k)`；
+/// - 缺额 `1 - Σp_i` 兜给第 0 层（限于它自己 mask 覆盖的骨），底层没盖到的才回 `rest`；
 /// - `mask` 一律生效，没有"第一层忽略 mask"的特例；
 /// - additive 层在全部 override 层之后按列表顺序叠加；
 /// - `weight <= 0` 的层等价于不存在。
@@ -137,7 +138,6 @@ pub fn fold_into(layers: &[Layer<'_>], rest: &Pose, out: &mut Pose) -> Result<()
     // ---- 1. override 层的绝对比例权重（按骨） ----
     // 从最后一层往前乘 (1 - e)，得到 p_i = e_i · Π_{k>i}(1 - e_k)
     let mut remaining = vec![1.0f32; n];
-    let mut rest_w = vec![1.0f32; n];
     let mut weights: Vec<Option<Vec<f32>>> = vec![None; layers.len()];
 
     for i in (0..layers.len()).rev() {
@@ -156,10 +156,30 @@ pub fn fold_into(layers: &[Layer<'_>], rest: &Pose, out: &mut Pose) -> Result<()
             p[j] = e * remaining[j];
             remaining[j] *= 1.0 - e;
         }
-        for j in 0..n {
-            rest_w[j] -= p[j];
-        }
         weights[i] = Some(p);
+    }
+
+    // ---- 1b. 缺额兜底 ----
+    // 循环走完 `remaining[j]` 就是 1 - Σp_i。缺额优先兜给第 0 层（它是"底"），
+    // 但只在第 0 层自己 mask 允许的范围里兜——底层 mask 之外的骨仍旧回 rest，
+    // 否则"只盖半身"的底层会把整副骨架都拽过去。
+    let mut rest_w = vec![0.0f32; n];
+    let base_is_override = layers[0].mode == BlendMode::Override;
+    match weights[0].as_mut() {
+        Some(p0) if base_is_override => {
+            let base_mask: Vec<f32> = match layers[0].mask {
+                Some(m) => (0..n).map(|j| m.weight(j).clamp(0.0, 1.0)).collect(),
+                None => vec![1.0; n],
+            };
+            for j in 0..n {
+                p0[j] += remaining[j] * base_mask[j];
+                rest_w[j] = remaining[j] * (1.0 - base_mask[j]);
+            }
+        }
+        _ => {
+            // 第 0 层不是 override（或权重为 0）：缺额只能回 rest
+            rest_w.copy_from_slice(&remaining);
+        }
     }
     for j in 0..n {
         // 数值误差以外不应为负；为负说明权重溢出，硬归零
