@@ -35,7 +35,7 @@ mod tests;
 
 pub use blend::{blend, fold, BlendMode, Layer};
 pub use clip::{Clip, Sampler};
-pub use mask::Mask;
+pub use mask::{Mask, MaskSpec};
 pub use motion::{MotionDelta, MotionExtractor};
 pub use pose::{JointTrs, Pose};
 pub use skeleton::Skeleton;

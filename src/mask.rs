@@ -19,12 +19,85 @@ impl std::fmt::Debug for Mask {
     }
 }
 
+/// Mask 的构造参数。两条老路径（`names` + `feather`、`table` + `default` + `root`）
+/// 都在这里合流，落到同一份 `Vec<f32>`。
+///
+/// 求值顺序：全骨铺 `default` → `root` 子树外归零 → `names` 置 1.0 →
+/// `feather` 铺过渡带 → `table` 逐骨覆盖（显式值优先于作用域）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaskSpec<'a> {
+    /// 显式列出的骨，置 1.0。
+    pub names: &'a [&'a str],
+    /// 从 `names` 向子骨铺的过渡带层数。
+    pub feather: u32,
+    /// 逐骨覆盖表，最后写，优先级最高。
+    pub table: &'a [(&'a str, f32)],
+    /// 所有骨的起始值。
+    pub default: f32,
+    /// 作用域：只在该骨的子树内保留权重，子树外恒 0。
+    pub root: Option<&'a str>,
+}
+
 impl Mask {
     /// 按骨名建 Mask。`feather = 0` 是硬边界；`feather = n` 表示向子骨方向
     /// 铺 n 层过渡带（第 d 层权重 `1 - d/(n+1)`）。
     pub fn new(skel: &Skeleton, names: &[&str], feather: u32) -> Result<Mask> {
+        Mask::build(
+            skel,
+            &MaskSpec {
+                names,
+                feather,
+                ..MaskSpec::default()
+            },
+        )
+    }
+
+    /// 按逐骨权重表建 Mask。
+    ///
+    /// `default` 铺满全骨，`root` 把子树外归零，`table` 最后覆盖——表里的骨
+    /// 即使落在 `root` 外也照写，显式值优先于作用域。
+    pub fn from_table(
+        skel: &Skeleton,
+        table: &[(&str, f32)],
+        default: f32,
+        root: Option<&str>,
+    ) -> Result<Mask> {
+        Mask::build(
+            skel,
+            &MaskSpec {
+                table,
+                default,
+                root,
+                ..MaskSpec::default()
+            },
+        )
+    }
+
+    /// 统一构造：两条路径合流到这里。
+    pub fn build(skel: &Skeleton, spec: &MaskSpec) -> Result<Mask> {
         let n = skel.num_joints();
-        let mut weights = vec![0.0f32; n];
+        let mut weights = vec![spec.default.clamp(0.0, 1.0); n];
+
+        if let Some(r) = spec.root {
+            let ri = skel
+                .joint_index(r)
+                .ok_or_else(|| Error::BoneNotFound(r.to_owned()))?;
+            // 父索引恒小于子索引，从 root 正向一遍就能标出整棵子树
+            let parents = skel.joint_parents();
+            let mut inside = vec![false; n];
+            inside[ri] = true;
+            for j in (ri + 1)..n {
+                let p = parents[j];
+                if p >= 0 && inside[p as usize] {
+                    inside[j] = true;
+                }
+            }
+            for j in 0..n {
+                if !inside[j] {
+                    weights[j] = 0.0;
+                }
+            }
+        }
 
         // 子骨表（父索引恒小于子索引，正向一遍就够）
         let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -35,8 +108,8 @@ impl Mask {
         }
 
         let mut seeded = vec![false; n];
-        let mut seeds = Vec::with_capacity(names.len());
-        for name in names {
+        let mut seeds = Vec::with_capacity(spec.names.len());
+        for name in spec.names {
             let idx = skel
                 .joint_index(name)
                 .ok_or_else(|| Error::BoneNotFound((*name).to_owned()))?;
@@ -44,11 +117,9 @@ impl Mask {
             seeded[idx] = true;
             weights[idx] = 1.0;
         }
-        if seeds.is_empty() {
-            return Err(Error::Empty);
-        }
 
-        if feather > 0 {
+        if spec.feather > 0 {
+            let feather = spec.feather;
             let mut depth = vec![u32::MAX; n];
             let mut frontier = seeds;
             for d in 0..feather {
@@ -72,10 +143,29 @@ impl Mask {
             }
         }
 
+        for (name, w) in spec.table {
+            let i = skel
+                .joint_index(name)
+                .ok_or_else(|| Error::BoneNotFound((*name).to_owned()))?;
+            weights[i] = w.clamp(0.0, 1.0);
+        }
+
+        let mut names: Vec<String> = spec.names.iter().map(|s| (*s).to_owned()).collect();
+        for (name, _) in spec.table {
+            if !names.iter().any(|n| n == name) {
+                names.push((*name).to_owned());
+            }
+        }
+
+        // 全空 = 一张没有任何骨的 mask，等同没建
+        if names.is_empty() && spec.default <= 0.0 {
+            return Err(Error::Empty);
+        }
+
         Ok(Mask {
             n_joints: n,
             skel_id: skel.id(),
-            names: names.iter().map(|s| (*s).to_owned()).collect(),
+            names,
             weights,
         })
     }

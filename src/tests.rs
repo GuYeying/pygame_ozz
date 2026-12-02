@@ -227,3 +227,53 @@ fn mask_feather_ramps_down_the_hierarchy() {
     assert!((mask.weight(1) - (1.0 - 1.0 / 3.0)).abs() < 1e-6);
     assert!((mask.weight(2) - (1.0 - 2.0 / 3.0)).abs() < 1e-6);
 }
+
+/// 分叉骨架：j0 → {j1 → j2, j3}
+fn make_fork_skeleton() -> Skeleton {
+    let parents = [None, Some(0), Some(1), Some(0)];
+    let joints: Vec<Joint> = parents
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Joint {
+            name: format!("j{i}"),
+            parent: *p,
+            ..Joint::default()
+        })
+        .collect();
+    Skeleton::from_bones(&joints).unwrap()
+}
+
+#[test]
+fn mask_from_table_uses_default_outside_the_overrides() {
+    let skel = make_skeleton(4);
+    let mask = Mask::from_table(&skel, &[("j1", 1.0)], 0.5, None).unwrap();
+    assert!((mask.weight(0) - 0.5).abs() < 1e-6, "没覆盖的骨取 default");
+    assert!((mask.weight(1) - 1.0).abs() < 1e-6, "表里的骨取表值");
+    assert!((mask.weight(2) - 0.5).abs() < 1e-6);
+    assert!((mask.weight(3) - 0.5).abs() < 1e-6);
+
+    // 超界值被 clamp
+    let mask = Mask::from_table(&skel, &[("j0", 3.0)], 0.0, None).unwrap();
+    assert!((mask.weight(0) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn mask_from_table_root_limits_default_scope() {
+    let skel = make_fork_skeleton();
+    // j1 子树 = {j1, j2}；j0 和 j3 在树外
+    let mask = Mask::from_table(&skel, &[], 1.0, Some("j1")).unwrap();
+    assert!(mask.weight(0).abs() < 1e-6, "root 自身之上归零");
+    assert!((mask.weight(1) - 1.0).abs() < 1e-6);
+    assert!((mask.weight(2) - 1.0).abs() < 1e-6);
+    assert!(mask.weight(3).abs() < 1e-6, "旁支归零");
+
+    // 显式值优先于作用域：root 外的骨也能写进来
+    let mask = Mask::from_table(&skel, &[("j3", 0.4)], 1.0, Some("j1")).unwrap();
+    assert!((mask.weight(3) - 0.4).abs() < 1e-6);
+    assert!((mask.weight(1) - 1.0).abs() < 1e-6);
+
+    // root 不存在时报错
+    assert!(Mask::from_table(&skel, &[], 1.0, Some("nope")).is_err());
+    // 表里的骨不存在时报错
+    assert!(Mask::from_table(&skel, &[("nope", 1.0)], 1.0, None).is_err());
+}
