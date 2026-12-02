@@ -294,3 +294,84 @@ fn mask_from_table_root_limits_default_scope() {
     // 表里的骨不存在时报错
     assert!(Mask::from_table(&skel, &[("nope", 1.0)], 1.0, None).is_err());
 }
+
+#[test]
+fn mask_by_index_matches_mask_by_name() {
+    let skel = make_fork_skeleton();
+    let by_name = skel.mask(&["j0"], 2).unwrap();
+    let by_idx = skel.mask_indices(&[0], 2).unwrap();
+    for j in 0..skel.num_joints() {
+        assert!(
+            (by_name.weight(j) - by_idx.weight(j)).abs() < 1e-6,
+            "第 {j} 根权重不一致：{} vs {}",
+            by_name.weight(j),
+            by_idx.weight(j)
+        );
+    }
+    // 索引越界要报错
+    assert!(skel.mask_indices(&[9], 0).is_err());
+}
+
+#[test]
+fn mask_set_weight_is_in_place() {
+    let skel = make_fork_skeleton();
+    let mut mask = Mask::from_table(&skel, &[], 1.0, None).unwrap();
+    mask.set_weight(3, 0.25).unwrap();
+    assert!((mask.weight(3) - 0.25).abs() < 1e-6, "就地改权重");
+    assert!((mask.weight(0) - 1.0).abs() < 1e-6, "别的骨不受影响");
+
+    mask.set_weights(&[0, 1], 0.0).unwrap();
+    assert!(mask.weight(0).abs() < 1e-6);
+    assert!(mask.weight(1).abs() < 1e-6);
+
+    // 超界值与越界索引
+    mask.set_weight(2, 5.0).unwrap();
+    assert!((mask.weight(2) - 1.0).abs() < 1e-6, "clamp 到 1");
+    assert!(mask.set_weight(9, 0.5).is_err());
+}
+
+#[test]
+fn sampler_advance_walks_the_time_line() {
+    let skel = make_skeleton(2);
+    let clip = make_clip(&skel, true);      // 2 秒、循环
+    let mut s = clip.sampler();
+    assert_eq!(s.phase(), 0.0);
+
+    // 半秒 → 相位 0.25
+    let p = s.advance(0.5);
+    assert!((p - 0.25).abs() < 1e-6, "0.5s / 2s = 0.25，得 {p}");
+    assert!((s.time() - 0.5).abs() < 1e-6);
+
+    // 超过一圈要绕回
+    let p = s.advance(2.0);
+    assert!((p - 0.25).abs() < 1e-6, "2.5s 应绕回 0.25，得 {p}");
+
+    // 倒放
+    s.seek(0.5);
+    s.set_speed(-1.0);
+    let p = s.advance(0.25);
+    assert!((p - 0.125).abs() < 1e-6, "倒放 0.25s → 0.125，得 {p}");
+    assert!(!s.finished(), "循环动画永远不算播完");
+
+    // seek_phase 与 phase 对称
+    s.set_speed(1.0);
+    s.seek_phase(0.5);
+    assert!((s.time() - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn sampler_finished_only_for_clamped_clips() {
+    let skel = make_skeleton(2);
+    let clip = make_clip(&skel, false);     // 2 秒、不循环
+    let mut s = clip.sampler();
+    assert!(!s.finished(), "还没开始");
+    s.advance(1.5);
+    assert!(!s.finished(), "1.5s 还没到头");
+    s.advance(1.0);
+    assert!(s.finished(), "越过 2s 应标记播完");
+    assert!((s.time() - 2.0).abs() < 1e-6, "非循环 clamp 到时长");
+
+    s.reset();
+    assert!(!s.finished());
+    assert_eq!(s.time(), 0.0);
+}

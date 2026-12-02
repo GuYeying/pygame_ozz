@@ -116,11 +116,22 @@ impl Clip {
             num_joints: self.num_joints,
             skel_id: self.skel_id,
             looped: self.looped,
+            time: 0.0,
+            speed: 1.0,
         }
     }
 }
 
-/// 采样开关：`phase` → [`Pose`]。
+/// 采样开关：`phase` → [`Pose`]，外加一个自带的时间轴。
+///
+/// 两条用法并存：
+///
+/// - **无状态**：`pose(phase)` 直接喂相位，调用方自己管时间——混合时两条
+///   动画要相位对齐，只能走这条。
+/// - **有状态**：`advance(dt)` 推进内部 `time` 并返回相位，`speed` 可负、
+///   可变速；循环动画自动取模，非循环播完 `finished()` 置真。
+///
+/// 两条并存是因为"对齐采样"和"单条播放"是不同需求，不该逼调用方二选一。
 ///
 /// 不是 `Sync`，一个实例只在一个线程用。
 pub struct Sampler {
@@ -130,6 +141,10 @@ pub struct Sampler {
     num_joints: usize,
     skel_id: u64,
     looped: bool,
+    /// 内部播放时间（秒），可越界，读写时归一
+    time: f32,
+    /// 播放倍率，负数倒放
+    speed: f32,
 }
 
 impl std::fmt::Debug for Sampler {
@@ -157,6 +172,79 @@ impl Sampler {
 
     pub fn set_loop(&mut self, on: bool) {
         self.looped = on;
+        self.time = self.wrap(self.time);
+    }
+
+    /// 推进 `dt * speed` 秒，返回推进后的相位。
+    pub fn advance(&mut self, dt: f32) -> f32 {
+        self.time = self.wrap(self.time + dt * self.speed);
+        self.phase()
+    }
+
+    /// 推进并指定本次倍率（不改 `speed` 字段，用于临时加减速）。
+    pub fn advance_by(&mut self, dt: f32, speed: f32) -> f32 {
+        self.time = self.wrap(self.time + dt * speed);
+        self.phase()
+    }
+
+    /// 当前内部时间（秒，已归一）。
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    /// 当前相位 `time / duration`。
+    pub fn phase(&self) -> f32 {
+        if self.duration <= 0.0 {
+            0.0
+        } else {
+            self.time / self.duration
+        }
+    }
+
+    /// 跳到指定秒数（按 loop / clamp 规则归一）。
+    pub fn seek(&mut self, seconds: f32) {
+        self.time = self.wrap(seconds);
+    }
+
+    /// 跳到指定相位。
+    pub fn seek_phase(&mut self, phase: f32) {
+        self.seek(phase * self.duration);
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed;
+    }
+
+    /// 非循环动画是否播到头（`speed >= 0` 看尾部，倒放看头部）。循环动画恒假。
+    pub fn finished(&self) -> bool {
+        if self.looped {
+            return false;
+        }
+        if self.speed >= 0.0 {
+            self.time >= self.duration
+        } else {
+            self.time <= 0.0
+        }
+    }
+
+    /// 回到起点（`speed` 保留）。
+    pub fn reset(&mut self) {
+        self.time = 0.0;
+    }
+
+    /// 秒数 → 合法时间。循环取模（负数也对），非循环 clamp。
+    fn wrap(&self, t: f32) -> f32 {
+        if self.duration <= 0.0 {
+            0.0
+        } else if self.looped {
+            t.rem_euclid(self.duration)
+        } else {
+            t.clamp(0.0, self.duration)
+        }
     }
 
     /// 采样到一个新 Pose。`loop = true` 时 `phase` 自动取模，否则 clamp 到 [0, 1]。

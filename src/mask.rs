@@ -22,13 +22,15 @@ impl std::fmt::Debug for Mask {
 /// Mask 的构造参数。两条老路径（`names` + `feather`、`table` + `default` + `root`）
 /// 都在这里合流，落到同一份 `Vec<f32>`。
 ///
-/// 求值顺序：全骨铺 `default` → `root` 子树外归零 → `names` 置 1.0 →
+/// 求值顺序：全骨铺 `default` → `root` 子树外归零 → `names` / `indices` 置 1.0 →
 /// `feather` 铺过渡带 → `table` 逐骨覆盖（显式值优先于作用域）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MaskSpec<'a> {
-    /// 显式列出的骨，置 1.0。
+    /// 显式列出的骨（按名），置 1.0。
     pub names: &'a [&'a str],
-    /// 从 `names` 向子骨铺的过渡带层数。
+    /// 显式列出的骨（按索引），语义同 `names`，省掉建表时的名字查找。
+    pub indices: &'a [usize],
+    /// 从 `names` / `indices` 向子骨铺的过渡带层数。
     pub feather: u32,
     /// 逐骨覆盖表，最后写，优先级最高。
     pub table: &'a [(&'a str, f32)],
@@ -73,6 +75,18 @@ impl Mask {
         )
     }
 
+    /// 按骨索引建 Mask，语义同 [`Mask::new`]，省掉名字查找。
+    pub fn from_indices(skel: &Skeleton, indices: &[usize], feather: u32) -> Result<Mask> {
+        Mask::build(
+            skel,
+            &MaskSpec {
+                indices,
+                feather,
+                ..MaskSpec::default()
+            },
+        )
+    }
+
     /// 统一构造：两条路径合流到这里。
     pub fn build(skel: &Skeleton, spec: &MaskSpec) -> Result<Mask> {
         let n = skel.num_joints();
@@ -108,11 +122,22 @@ impl Mask {
         }
 
         let mut seeded = vec![false; n];
-        let mut seeds = Vec::with_capacity(spec.names.len());
+        let mut seeds = Vec::with_capacity(spec.names.len() + spec.indices.len());
         for name in spec.names {
             let idx = skel
                 .joint_index(name)
                 .ok_or_else(|| Error::BoneNotFound((*name).to_owned()))?;
+            seeds.push(idx);
+            seeded[idx] = true;
+            weights[idx] = 1.0;
+        }
+        for &idx in spec.indices {
+            if idx >= n {
+                return Err(Error::JointOutOfRange {
+                    joint: idx,
+                    n_joints: n,
+                });
+            }
             seeds.push(idx);
             seeded[idx] = true;
             weights[idx] = 1.0;
@@ -151,6 +176,12 @@ impl Mask {
         }
 
         let mut names: Vec<String> = spec.names.iter().map(|s| (*s).to_owned()).collect();
+        for &idx in spec.indices {
+            let name = skel.joint_names()[idx].clone();
+            if !names.iter().any(|n| *n == name) {
+                names.push(name);
+            }
+        }
         for (name, _) in spec.table {
             if !names.iter().any(|n| n == name) {
                 names.push((*name).to_owned());
@@ -161,7 +192,6 @@ impl Mask {
         if names.is_empty() && spec.default <= 0.0 {
             return Err(Error::Empty);
         }
-
         Ok(Mask {
             n_joints: n,
             skel_id: skel.id(),
@@ -185,6 +215,29 @@ impl Mask {
 
     pub fn weight(&self, joint: usize) -> f32 {
         self.weights.get(joint).copied().unwrap_or(0.0)
+    }
+
+    /// 就地改一根骨的权重（clamp 到 0..=1）。
+    ///
+    /// 每帧要动遮罩走这条：不重建、不分配、不查名字。`Mask::build` 是建资产时用的，
+    /// 放进帧循环里光那几次 `String` 分配就够呛。
+    pub fn set_weight(&mut self, joint: usize, w: f32) -> Result<()> {
+        if joint >= self.n_joints {
+            return Err(Error::JointOutOfRange {
+                joint,
+                n_joints: self.n_joints,
+            });
+        }
+        self.weights[joint] = w.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// 一次改一批骨（按索引），全部写同一个权重。
+    pub fn set_weights(&mut self, indices: &[usize], w: f32) -> Result<()> {
+        for &j in indices {
+            self.set_weight(j, w)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn weights(&self) -> &[f32] {

@@ -113,6 +113,11 @@ impl Skeleton {
         Mask::new(self, names, feather)
     }
 
+    /// 按骨索引生成空间 Mask（语义同 [`Skeleton::mask`]，省掉名字查找）。
+    pub fn mask_indices(&self, indices: &[usize], feather: u32) -> Result<Mask> {
+        Mask::from_indices(self, indices, feather)
+    }
+
     /// 模型空间矩阵流（每骨 16 f32 列主序）。
     pub fn model_matrices(&self, pose: &Pose) -> Result<Vec<f32>> {
         let models = self.model_matrices_raw(pose)?;
