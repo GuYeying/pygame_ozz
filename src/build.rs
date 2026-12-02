@@ -229,7 +229,7 @@ fn unique_names(joints: &[Joint]) -> Vec<String> {
         .collect()
 }
 
-/// 写骨架资产（可直接喂 `Skeleton::from_archive` / `Player`）。
+/// 写骨架资产（可直接喂 `Skeleton::from_bytes`）。
 ///
 /// 父索引必须是 `Some(p)` 且 `p < 索引`（父在子前），否则返回 None。
 #[must_use]
@@ -426,7 +426,7 @@ pub fn animation_bytes(name: &str, times: &[f32], frames: &[Vec<[f32; 10]>]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Player, demo_animation_bytes};
+    use crate::demo_animation_bytes;
     use ozz_animation_rs::{Animation, Skeleton};
 
     #[test]
@@ -520,23 +520,23 @@ mod tests {
         assert_eq!(anim.num_tracks(), 4); // 轨道补到 4 的倍数
         assert!((anim.duration() - 1.0).abs() < 1e-6);
 
-        let mut p = Player::new(&skel_bytes, &anim_bytes).expect("Player 构建");
-        p.sample(0.0).unwrap();
-        let m0 = p.model_matrices();
+        let skel = crate::Skeleton::from_bytes(&skel_bytes).unwrap();
+        let clip = crate::Clip::from_bytes(&anim_bytes, &skel, false).expect("Clip 构建");
+        let mut s = clip.sampler();
+        let pose = s.pose(0.0).unwrap();
+        let m0 = skel.model_matrices(&pose).unwrap();
         // 末端关节世界位置 = (0, 2, 0)
         assert!((m0[2 * 16 + 13] - 2.0).abs() < 1e-4, "{:?}", &m0[32..48]);
         // 递增采样（缓存顺序前进）：0.25 应在 22.5 度附近
         for (r, deg) in [(0.125f32, 11.25f32), (0.25, 22.5), (0.5, 45.0), (0.75, 67.5)] {
-            p.sample(r).unwrap();
-            let m = p.model_matrices();
+            let m = skel.model_matrices(&s.pose(r).unwrap()).unwrap();
             let (s, c) = (deg.to_radians() / 2.0).sin_cos();
             // 末端位置 = R(z, deg) * (0, 1, 0) + (0, 1, 0)
             let want = (-s * c * 2.0, 1.0 + (c * c - s * s));
             assert!((m[2 * 16 + 12] - want.0).abs() < 2e-2, "r={r} x={} want {}", m[32 + 12], want.0);
             assert!((m[2 * 16 + 13] - want.1).abs() < 2e-2, "r={r} y={} want {}", m[32 + 13], want.1);
         }
-        p.sample(1.0).unwrap();
-        let m1 = p.model_matrices();
+        let m1 = skel.model_matrices(&s.pose(1.0).unwrap()).unwrap();
         // 90 度后末端绕 Z 转到 (-1, 1, 0)
         assert!((m1[2 * 16 + 12] + 1.0).abs() < 1e-3, "{:?}", &m1[32..48]);
         assert!((m1[2 * 16 + 13] - 1.0).abs() < 1e-3, "{:?}", &m1[32..48]);
@@ -559,7 +559,9 @@ mod tests {
         let times = [0.0f32, 1.0, 2.0, 3.0, 4.0];
         let frames: Vec<_> = (0..5).map(|i| frame(i as f32)).collect();
         let anim_bytes = animation_bytes("ramp", &times, &frames).expect("写动画");
-        let mut p = Player::new(&skel_bytes, &anim_bytes).expect("Player 构建");
+        let skel = crate::Skeleton::from_bytes(&skel_bytes).unwrap();
+        let clip = crate::Clip::from_bytes(&anim_bytes, &skel, false).expect("Clip 构建");
+        let mut s = clip.sampler();
         for (r, want) in [
             (0.0f32, 0.0f32),
             (0.125, 0.5),
@@ -568,8 +570,7 @@ mod tests {
             (0.75, 3.0),
             (1.0, 4.0),
         ] {
-            p.sample(r).unwrap();
-            let y = p.model_matrices()[13];
+            let y = skel.model_matrices(&s.pose(r).unwrap()).unwrap()[13];
             assert!((y - want).abs() < 2e-2, "ratio={r} y={y} want {want}");
         }
     }
@@ -595,10 +596,11 @@ mod tests {
             frame([0.0, 0.0, -s, -c]), // 与上一帧是同一个 90 度
         ];
         let anim_bytes = animation_bytes("flip", &times, &frames).expect("写动画");
-        let mut p = Player::new(&skel_bytes, &anim_bytes).expect("Player 构建");
+        let skel = crate::Skeleton::from_bytes(&skel_bytes).unwrap();
+        let clip = crate::Clip::from_bytes(&anim_bytes, &skel, false).expect("Clip 构建");
+        let mut s = clip.sampler();
         // 0.25 是 0 度 → 90 度的中点：末端应到 (-sin45, 1+cos45)
-        p.sample(0.25).unwrap();
-        let m = p.model_matrices();
+        let m = skel.model_matrices(&s.pose(0.25).unwrap()).unwrap();
         let r45 = 45.0f32.to_radians();
         let want = (-r45.sin(), 1.0 + r45.cos());
         assert!(
@@ -607,8 +609,7 @@ mod tests {
             &m[32..48]
         );
         // 0.75 落在两个等值键之间：必须仍停在 90 度，不能绕反方向弹开
-        p.sample(0.75).unwrap();
-        let m2 = p.model_matrices();
+        let m2 = skel.model_matrices(&s.pose(0.75).unwrap()).unwrap();
         assert!(
             (m2[2 * 16 + 12] + 1.0).abs() < 5e-2 && (m2[2 * 16 + 13] - 1.0).abs() < 5e-2,
             "r=0.75 应仍停在 90 度：{:?}",
