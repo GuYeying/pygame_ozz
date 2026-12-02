@@ -21,6 +21,7 @@
 #![feature(portable_simd)]
 
 pub mod build;
+pub mod render;
 
 mod blend;
 mod clip;
